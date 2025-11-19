@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Resort Map – Live Annotations</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <!-- Leaflet CSS -->
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  />
+
+  <style>
+    body, html {
+      margin: 0;
+      height: 100%;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #map {
+      width: 100%;
+      height: 100vh;
+    }
+
+    .leaflet-control-attribution {
+      display: none !important;
+    }
+
+    /* Text label */
+    .room-label-inner {
+      display: inline-block;
+      font-size: 13px;
+      font-weight: 700;
+      color: #ff2d2d;
+      text-shadow: 0 0 4px #ffffff, 0 0 6px #ffffff;
+      transform-origin: center center;
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    /* Toolbar */
+    #annotate-toolbar {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 5000;
+      background: #ffffffee;
+      padding: 8px 10px;
+      border-radius: 6px;
+      box-shadow: 0 0 6px rgba(0,0,0,0.3);
+      font-size: 12px;
+    }
+    #annotate-toolbar button {
+      display: block;
+      width: 140px;
+      margin: 3px 0;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    #annotate-toolbar button.active {
+      background: #1890ff;
+      color: #fff;
+      border: 1px solid #1890ff;
+    }
+
+    #coord-box {
+      position: fixed;
+      bottom: 10px;
+      left: 10px;
+      z-index: 5000;
+      background: #ffffffee;
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      box-shadow: 0 0 4px rgba(0,0,0,0.2);
+    }
+
+    /* Rotation panel – always visible */
+    #rotate-panel {
+      position: fixed;
+      bottom: 10px;
+      right: 10px;
+      z-index: 6000;
+      background: #ffffffee;
+      padding: 8px 10px;
+      border-radius: 6px;
+      box-shadow: 0 0 6px rgba(0,0,0,0.35);
+      font-size: 12px;
+      min-width: 220px;
+      display: block;
+    }
+    #rotate-panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+    }
+    #rotate-panel-close {
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      font-size: 14px;
+    }
+    #rotate-slider {
+      width: 100%;
+    }
+    #rotate-angle-value {
+      font-weight: 600;
+      margin-left: 4px;
+    }
+  </style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div id="annotate-toolbar">
+  <div style="font-weight:600;margin-bottom:4px;">Live tools</div>
+  <button id="btn-text">➕ Add text label</button>
+  <button id="btn-image">➕ Add image</button>
+  <button id="btn-none">❌ Tool: none</button>
+</div>
+
+<div id="coord-box">Lat, Lng</div>
+
+<div id="rotate-panel">
+  <div id="rotate-panel-header">
+    <span>Edit rotation</span>
+    <button id="rotate-panel-close">✕</button>
+  </div>
+  <div style="margin-bottom:4px;">
+    Angle:
+    <span id="rotate-angle-value">0°</span>
+  </div>
+  <input type="range" id="rotate-slider" min="0" max="360" step="1" value="0" />
+  <div style="margin-top:4px;font-size:11px;color:#555;">
+    Click any text label once to select it, then move the slider to rotate. Double-click label to edit text.
+  </div>
+</div>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script>
+// ------------------------------
+// MAP SETUP
+// ------------------------------
+const map = L.map('map', { doubleClickZoom: false })
+  .setView([4.30643, 73.50549], 18);
+
+const satellite = L.tileLayer(
+  'https://api.maptiler.com/maps/satellite/{z}/{x}/{y}.jpg?key=IVThvlxcjPfkoEH3bDtV',
+  {
+    maxZoom: 20,
+    tileSize: 512,
+    zoomOffset: -1
+  }
+).addTo(map);
+
+// Drone overlay
+L.imageOverlay(
+  'island2025.JPG',
+  [
+    [4.3025, 73.4985],
+    [4.3140, 73.5098]
+  ],
+  { opacity: 0.96 }
+).addTo(map);
+
+// ------------------------------
+// UTIL: Create text label icon
+// ------------------------------
+function makeTextIcon(text, angleDeg) {
+  const angle = angleDeg || 0;
+  return L.divIcon({
+    className: '',
+    html: `<div class="room-label-inner" style="transform: rotate(${angle}deg);">${text}</div>`,
+    iconSize: [40, 20],
+    iconAnchor: [20, 10]
+  });
+}
+
+// ------------------------------
+// STATE + PERSISTENCE
+// ------------------------------
+const STORAGE_KEY = 'resortMapAnnotations_v1';
+
+let tool = 'none';
+let annotations = []; // {id, type, text/url, lat, lng, angle}
+let nextId = 1;
+let selectedId = null;
+let currentMarkerById = {}; // id -> marker
+
+const annotationLayer = L.layerGroup().addTo(map);
+
+// Save to localStorage
+function saveAnnotations() {
+  try {
+    const data = { annotations, nextId };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch (err) {
+    console.error('Save failed', err);
+  }
+}
+
+// Load from localStorage
+function loadAnnotations() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (Array.isArray(data.annotations)) annotations = data.annotations;
+    if (typeof data.nextId === 'number') nextId = data.nextId;
+  } catch (err) {
+    console.error('Load failed', err);
+  }
+}
+
+// ------------------------------
+// TOOLBAR
+// ------------------------------
+const btnText = document.getElementById('btn-text');
+const btnImage = document.getElementById('btn-image');
+const btnNone = document.getElementById('btn-none');
+
+function setTool(t) {
+  tool = t;
+  [btnText, btnImage, btnNone].forEach(b => b.classList.remove('active'));
+  if (t === 'text') btnText.classList.add('active');
+  if (t === 'image') btnImage.classList.add('active');
+  if (t === 'none') btnNone.classList.add('active');
+}
+btnText.onclick = () => setTool('text');
+btnImage.onclick = () => setTool('image');
+btnNone.onclick = () => setTool('none');
+setTool('none');
+
+// ------------------------------
+// COORD BOX + placing
+// ------------------------------
+const coordBox = document.getElementById('coord-box');
+
+map.on('click', (e) => {
+  coordBox.textContent = `${e.latlng.lat.toFixed(6)}, ${e.latlng.lng.toFixed(6)}`;
+
+  if (tool === 'text') {
+    const t = prompt('Label text:');
+    if (!t || !t.trim()) return;
+    const ann = {
+      id: nextId++,
+      type: 'text',
+      text: t.trim(),
+      lat: e.latlng.lat,
+      lng: e.latlng.lng,
+      angle: 0
+    };
+    annotations.push(ann);
+    saveAnnotations();
+    renderAnnotations();
+    selectLabel(ann.id);
+
+  } else if (tool === 'image') {
+    const u = prompt('Image URL (https://...):');
+    if (!u || !u.trim()) return;
+    const ann = {
+      id: nextId++,
+      type: 'image',
+      url: u.trim(),
+      lat: e.latlng.lat,
+      lng: e.latlng.lng
+    };
+    annotations.push(ann);
+    saveAnnotations();
+    renderAnnotations();
+  }
+});
+
+// ------------------------------
+// RENDER ANNOTATIONS
+// ------------------------------
+function renderAnnotations() {
+  annotationLayer.clearLayers();
+  currentMarkerById = {};
+
+  annotations.forEach(a => {
+    let marker;
+
+    if (a.type === 'text') {
+      marker = L.marker([a.lat, a.lng], {
+        icon: makeTextIcon(a.text, a.angle),
+        draggable: true
+      }).addTo(annotationLayer);
+
+      marker.on('dragend', (e) => {
+        const ll = e.target.getLatLng();
+        a.lat = ll.lat;
+        a.lng = ll.lng;
+        saveAnnotations();
+      });
+
+      // click: select for rotation
+      marker.on('click', (e) => {
+        L.DomEvent.stopPropagation(e);
+        selectLabel(a.id);
+      });
+
+      // double-click: edit text
+      marker.on('dblclick', (e) => {
+        L.DomEvent.stopPropagation(e);
+        const newText = prompt('Edit text:', a.text);
+        if (newText && newText.trim()) {
+          a.text = newText.trim();
+          marker.setIcon(makeTextIcon(a.text, a.angle || 0));
+          saveAnnotations();
+        }
+      });
+
+    } else if (a.type === 'image') {
+      marker = L.marker([a.lat, a.lng], {
+        draggable: true,
+        icon: L.divIcon({
+          className: '',
+          html: `<img src="${a.url}" style="width:110px;border-radius:4px;border:2px solid #fff;box-shadow:0 0 4px rgba(0,0,0,0.5);">`,
+          iconSize: [110, 70],
+          iconAnchor: [55, 35]
+        })
+      }).addTo(annotationLayer);
+
+      marker.on('dragend', (e) => {
+        const ll = e.target.getLatLng();
+        a.lat = ll.lat;
+        a.lng = ll.lng;
+        saveAnnotations();
+      });
+
+      marker.on('dblclick', (e) => {
+        L.DomEvent.stopPropagation(e);
+        const url = prompt('Edit image URL:', a.url);
+        if (url && url.trim()) {
+          a.url = url.trim();
+          saveAnnotations();
+          renderAnnotations();
+        }
+      });
+    }
+
+    currentMarkerById[a.id] = marker;
+  });
+
+  // refresh slider if a label was selected before
+  if (selectedId !== null) {
+    const ann = annotations.find(x => x.id === selectedId && x.type === 'text');
+    if (ann) {
+      const norm = (ann.angle + 360) % 360;
+      rotateSlider.value = norm;
+      rotateAngleValue.textContent = `${norm}°`;
+    }
+  }
+}
+
+// ------------------------------
+// ROTATION PANEL
+// ------------------------------
+const rotateSlider = document.getElementById('rotate-slider');
+const rotateAngleValue = document.getElementById('rotate-angle-value');
+const rotateClose = document.getElementById('rotate-panel-close');
+
+function selectLabel(id) {
+  selectedId = id;
+  const ann = annotations.find(a => a.id === id && a.type === 'text');
+  if (!ann) return;
+
+  const norm = (ann.angle + 360) % 360;
+  rotateSlider.value = norm;
+  rotateAngleValue.textContent = `${norm}°`;
+
+  const marker = currentMarkerById[id];
+  if (marker) {
+    marker.setIcon(makeTextIcon(ann.text, ann.angle || 0));
+  }
+}
+
+rotateSlider.addEventListener('input', () => {
+  if (selectedId === null) return;
+  const ann = annotations.find(a => a.id === selectedId && a.type === 'text');
+  if (!ann) return;
+
+  const angle = parseInt(rotateSlider.value, 10) || 0;
+  ann.angle = angle;
+  rotateAngleValue.textContent = `${angle}°`;
+
+  const marker = currentMarkerById[selectedId];
+  if (marker) {
+    marker.setIcon(makeTextIcon(ann.text, ann.angle || 0));
+  }
+  saveAnnotations();
+});
+
+rotateClose.addEventListener('click', () => {
+  document.getElementById('rotate-panel').style.display = 'none';
+});
+
+// ------------------------------
+// BOOTSTRAP: load + render
+// ------------------------------
+loadAnnotations();
+renderAnnotations();
+</script>
+function addBlinkingPPM(lat, lng, color = 'red') {
+  let url = "";
+
+  if (color === 'red') url = "https://raw.githubusercontent.com/iamshaunjp/custom-icons/main/blink-red.gif";
+  if (color === 'yellow') url = "https://raw.githubusercontent.com/iamshaunjp/custom-icons/main/blink-yellow.gif";
+  if (color === 'green') url = "https://raw.githubusercontent.com/iamshaunjp/custom-icons/main/blink-green.gif";
+
+  const ann = {
+    id: nextId++,
+    type: 'image',
+    url: url,
+    lat: lat,
+    lng: lng,
+    size: 32,
+    ppmStatus: color
+  };
+
+  annotations.push(ann);
+  saveAnnotations();
+  renderAnnotations();
+}
+
+</body>
+</html>
